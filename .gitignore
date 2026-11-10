@@ -37,3 +37,4 @@ Thumbs.db
 
 # Withdrawal handler backup
 *.withdrawal-handler-backup
+database-before-render.db

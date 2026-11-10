@@ -3,8 +3,12 @@ from datetime import datetime, timedelta
 from werkzeug.security import generate_password_hash
 
 
-DATABASE = "database.db"
+import os
 
+DATABASE = os.path.join(
+    os.environ.get("RENDER_DISK_PATH", ""),
+    "database.db"
+) if os.environ.get("RENDER_DISK_PATH") else "database.db"
 
 # =========================================
 # DATABASE CONNECTION
