@@ -8,7 +8,7 @@ from flask import (
     session
 )
 
-import sqlite3
+import psycopg2
 
 from werkzeug.security import (
     generate_password_hash,
@@ -106,7 +106,7 @@ def register():
                     url_for("auth.login")
                 )
 
-            except sqlite3.IntegrityError:
+            except psycopg2.IntegrityError:
 
                 connection.close()
 
@@ -303,7 +303,7 @@ from flask import (
     session
 )
 
-import sqlite3
+import psycopg2
 
 from werkzeug.security import (
     generate_password_hash,
@@ -401,7 +401,7 @@ def register():
                     url_for("auth.login")
                 )
 
-            except sqlite3.IntegrityError:
+            except psycopg2.IntegrityError:
 
                 connection.close()
 
@@ -587,4 +587,5 @@ def logout():
     return redirect(
         url_for("auth.login")
     )
+
 

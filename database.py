@@ -1,748 +1,267 @@
-import sqlite3
-from datetime import datetime, timedelta
-from werkzeug.security import generate_password_hash
-
-
+﻿
 import os
+import psycopg2
+from psycopg2.extras import DictCursor
+from datetime import datetime
 
-DATABASE = os.path.join(
-    os.environ.get("RENDER_DISK_PATH", ""),
-    "database.db"
-) if os.environ.get("RENDER_DISK_PATH") else "database.db"
 
-# =========================================
-# DATABASE CONNECTION
-# =========================================
+class DatabaseCursor:
+    def __init__(self, cursor):
+        self.cursor = cursor
+
+    def execute(self, sql, params=None):
+        self.cursor.execute(sql.replace("?", "%s"), params or ())
+        return self
+
+    def __getattr__(self, name):
+        return getattr(self.cursor, name)
+
+class DatabaseConnection:
+    """Small compatibility layer for the existing SQLite-style routes."""
+
+    def __init__(self, connection):
+        self.connection = connection
+
+    def execute(self, sql, params=None):
+        cursor = self.connection.cursor()
+        sql = sql.replace("?", "%s")
+        cursor.execute(sql, params or ())
+        return cursor
+
+    def cursor(self):
+        return DatabaseCursor(self.connection.cursor())
+
+    def commit(self):
+        self.connection.commit()
+
+    def rollback(self):
+        self.connection.rollback()
+
+    def close(self):
+        self.connection.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        if exc_type:
+            self.rollback()
+        else:
+            self.commit()
+        self.close()
+
 
 def get_db():
-    connection = sqlite3.connect(DATABASE)
-    connection.row_factory = sqlite3.Row
+    database_url = os.environ.get("DATABASE_URL")
 
-    return connection
+    if not database_url:
+        raise RuntimeError(
+            "DATABASE_URL is missing. Add your Supabase connection "
+            "string to the application's environment variables."
+        )
 
+    connection = psycopg2.connect(
+        database_url,
+        sslmode="require",
+        cursor_factory=DictCursor
+    )
 
-# =========================================
-# PROCESS MATURED INVESTMENTS
-# =========================================
+    return DatabaseConnection(connection)
 
-def process_matured_investments():
-
-    connection = get_db()
-    current_time = datetime.now()
-
-    table_check = connection.execute("""
-        SELECT name
-        FROM sqlite_master
-        WHERE type = 'table'
-        AND name = 'investments'
-    """).fetchone()
-
-    if not table_check:
-        connection.close()
-        return
-
-    active_investments = connection.execute("""
-        SELECT *
-        FROM investments
-        WHERE status = ?
-    """, (
-        "Active",
-    )).fetchall()
-
-    for investment in active_investments:
-
-        maturity_date_value = investment["maturity_date"]
-
-        if not maturity_date_value:
-            continue
-
-        try:
-            maturity_date = datetime.fromisoformat(
-                maturity_date_value
-            )
-
-        except (ValueError, TypeError):
-            continue
-
-        if current_time >= maturity_date:
-
-            expected_return = investment["expected_return"]
-
-            if expected_return is None:
-                expected_return = investment["amount"]
-
-            connection.execute("""
-                UPDATE users
-                SET balance = balance + ?
-                WHERE id = ?
-            """, (
-                expected_return,
-                investment["user_id"]
-            ))
-
-            connection.execute("""
-                UPDATE investments
-                SET status = ?
-                WHERE id = ?
-            """, (
-                "Completed",
-                investment["id"]
-            ))
-
-            connection.execute("""
-                INSERT INTO transactions
-                (
-                    user_id,
-                    type,
-                    amount,
-                    status,
-                    description
-                )
-                VALUES (?, ?, ?, ?, ?)
-            """, (
-                investment["user_id"],
-                "Investment Return",
-                expected_return,
-                "Completed",
-                " investment maturity return"
-            ))
-
-    connection.commit()
-    connection.close()
-
-
-# =========================================
-# DATABASE INITIALIZATION
-# =========================================
 
 def init_db():
-
-    connection = get_db()
-
-    # =========================================
-    # USERS TABLE
-    # =========================================
-
-    connection.execute("""
-        CREATE TABLE IF NOT EXISTS users (
-
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-
-            full_name TEXT NOT NULL,
-
-            email TEXT UNIQUE NOT NULL,
-
-            password TEXT NOT NULL,
-
-            balance REAL DEFAULT 0,
-
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-
-        )
-    """)
-
-    # =========================================
-    # ADD ADMIN COLUMN
-    # =========================================
-
-    user_columns = connection.execute("""
-        PRAGMA table_info(users)
-    """).fetchall()
-
-    column_names = [
-        column["name"]
-        for column in user_columns
-    ]
-
-    if "is_admin" not in column_names:
-
-        connection.execute("""
-            ALTER TABLE users
-            ADD COLUMN is_admin INTEGER DEFAULT 0
-        """)
-
-    # =========================================
-    # TRANSACTIONS TABLE
-    # =========================================
-
-    connection.execute("""
-        CREATE TABLE IF NOT EXISTS transactions (
-
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-
-            user_id INTEGER NOT NULL,
-
-            type TEXT NOT NULL,
-
-            amount REAL NOT NULL,
-
-            status TEXT DEFAULT 'Completed',
-
-            description TEXT,
-
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-
-            FOREIGN KEY (user_id)
-            REFERENCES users(id)
-
-        )
-    """)
-
-    # =========================================
-    # INVESTMENTS TABLE
-    # =========================================
-
-    connection.execute("""
-        CREATE TABLE IF NOT EXISTS investments (
-
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-
-            user_id INTEGER NOT NULL,
-
-            plan_name TEXT NOT NULL,
-
-            amount REAL NOT NULL,
-
-            expected_return REAL NOT NULL,
-
-            duration_days INTEGER NOT NULL,
-
-            start_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-
-            maturity_date TIMESTAMP NOT NULL,
-
-            status TEXT DEFAULT 'Active',
-
-            FOREIGN KEY (user_id)
-            REFERENCES users(id)
-
-        )
-    """)
-
-    # =========================================
-    # WITHDRAWAL REQUESTS TABLE
-    # =========================================
-
-    connection.execute("""
-        CREATE TABLE IF NOT EXISTS withdrawal_requests (
-
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-
-            user_id INTEGER NOT NULL,
-
-            amount REAL NOT NULL,
-
-            status TEXT DEFAULT 'Pending',
-
-            withdrawal_method TEXT,
-
-            bank_name TEXT,
-
-            account_name TEXT,
-
-            account_number TEXT,
-
-            crypto_currency TEXT,
-
-            crypto_network TEXT,
-
-            wallet_address TEXT,
-
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-
-            processed_at TIMESTAMP,
-
-            FOREIGN KEY (user_id)
-            REFERENCES users(id)
-
-        )
-    """)
-
-    # =========================================
-    # DEPOSIT REQUESTS TABLE
-    # =========================================
-
-    connection.execute("""
-        CREATE TABLE IF NOT EXISTS deposit_requests (
-
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-
-            user_id INTEGER NOT NULL,
-
-            amount REAL NOT NULL,
-
-            status TEXT DEFAULT 'Pending',
-
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-
-            processed_at TIMESTAMP,
-
-            FOREIGN KEY (user_id)
-            REFERENCES users(id)
-
-        )
-    """)
-
-    # =========================================
-    # CREATE DEMO ADMIN
-    # =========================================
-
-    admin_email = "admin@blackrock.local"
-
-    existing_admin = connection.execute("""
-        SELECT id
-        FROM users
-        WHERE email = ?
-    """, (
-        admin_email,
-    )).fetchone()
-
-    if not existing_admin:
-
-        admin_password = generate_password_hash(
-            "Admin@12345"
-        )
-
-        connection.execute("""
-            INSERT INTO users
-            (
-                full_name,
-                email,
-                password,
-                balance,
-                is_admin
+    conn = get_db()
+
+    try:
+        statements = [
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                full_name TEXT NOT NULL,
+                email TEXT UNIQUE NOT NULL,
+                password TEXT NOT NULL,
+                balance DOUBLE PRECISION DEFAULT 0,
+                created_at TEXT DEFAULT (CURRENT_TIMESTAMP::text),
+                is_admin INTEGER DEFAULT 0
             )
-            VALUES (?, ?, ?, ?, ?)
-        """, (
-            "BlackRock Administrator",
-            admin_email,
-            admin_password,
-            0,
-            1
-        ))
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS transactions (
+                id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                user_id BIGINT,
+                type TEXT,
+                amount DOUBLE PRECISION DEFAULT 0,
+                status TEXT,
+                description TEXT,
+                created_at TEXT DEFAULT (CURRENT_TIMESTAMP::text)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS investments (
+                id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                user_id BIGINT,
+                plan_name TEXT,
+                amount DOUBLE PRECISION DEFAULT 0,
+                duration_days INTEGER DEFAULT 0,
+                return_rate DOUBLE PRECISION DEFAULT 0,
+                expected_return DOUBLE PRECISION DEFAULT 0,
+                status TEXT DEFAULT 'Active',
+                created_at TEXT DEFAULT (CURRENT_TIMESTAMP::text),
+                start_date TEXT,
+                maturity_date TEXT
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS withdrawal_requests (
+                id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                user_id BIGINT,
+                amount DOUBLE PRECISION DEFAULT 0,
+                status TEXT DEFAULT 'Pending',
+                created_at TEXT DEFAULT (CURRENT_TIMESTAMP::text),
+                processed_at TEXT,
+                withdrawal_method TEXT,
+                bank_name TEXT,
+                account_name TEXT,
+                account_number TEXT,
+                crypto_currency TEXT,
+                crypto_network TEXT,
+                wallet_address TEXT
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS deposit_requests (
+                id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                user_id BIGINT,
+                amount DOUBLE PRECISION DEFAULT 0,
+                status TEXT DEFAULT 'Pending',
+                created_at TEXT DEFAULT (CURRENT_TIMESTAMP::text),
+                processed_at TEXT,
+                currency TEXT,
+                network TEXT,
+                wallet_address TEXT,
+                reference TEXT
+            )
+            """
+        ]
 
-    else:
+        for statement in statements:
+            conn.execute(statement)
 
-        connection.execute("""
-            UPDATE users
-            SET is_admin = 1
-            WHERE email = ?
-        """, (
-            admin_email,
-        ))
+        conn.commit()
 
-    connection.commit()
-    connection.close()
+    except Exception:
+        conn.rollback()
+        raise
 
+    finally:
+        conn.close()
 
-# =========================================
-# DATABASE MIGRATION
-# =========================================
 
 def migrate_database():
+    """Add any supported columns that may be missing from older databases."""
 
-    connection = get_db()
+    conn = get_db()
 
-    # =========================================
-    # INVESTMENTS
-    # =========================================
+    migrations = [
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin INTEGER DEFAULT 0",
 
-    investment_columns = connection.execute("""
-        PRAGMA table_info(investments)
-    """).fetchall()
+        "ALTER TABLE investments ADD COLUMN IF NOT EXISTS return_rate DOUBLE PRECISION DEFAULT 0",
+        "ALTER TABLE investments ADD COLUMN IF NOT EXISTS start_date TEXT",
+        "ALTER TABLE investments ADD COLUMN IF NOT EXISTS maturity_date TEXT",
 
-    investment_column_names = [
-        column["name"]
-        for column in investment_columns
+        "ALTER TABLE withdrawal_requests ADD COLUMN IF NOT EXISTS processed_at TEXT",
+        "ALTER TABLE withdrawal_requests ADD COLUMN IF NOT EXISTS withdrawal_method TEXT",
+        "ALTER TABLE withdrawal_requests ADD COLUMN IF NOT EXISTS bank_name TEXT",
+        "ALTER TABLE withdrawal_requests ADD COLUMN IF NOT EXISTS account_name TEXT",
+        "ALTER TABLE withdrawal_requests ADD COLUMN IF NOT EXISTS account_number TEXT",
+        "ALTER TABLE withdrawal_requests ADD COLUMN IF NOT EXISTS crypto_currency TEXT",
+        "ALTER TABLE withdrawal_requests ADD COLUMN IF NOT EXISTS crypto_network TEXT",
+        "ALTER TABLE withdrawal_requests ADD COLUMN IF NOT EXISTS wallet_address TEXT",
+
+        "ALTER TABLE deposit_requests ADD COLUMN IF NOT EXISTS processed_at TEXT",
+        "ALTER TABLE deposit_requests ADD COLUMN IF NOT EXISTS currency TEXT",
+        "ALTER TABLE deposit_requests ADD COLUMN IF NOT EXISTS network TEXT",
+        "ALTER TABLE deposit_requests ADD COLUMN IF NOT EXISTS wallet_address TEXT",
+        "ALTER TABLE deposit_requests ADD COLUMN IF NOT EXISTS reference TEXT"
     ]
 
-    if "plan_name" not in investment_column_names:
+    try:
+        for statement in migrations:
+            conn.execute(statement)
 
-        connection.execute("""
-            ALTER TABLE investments
-            ADD COLUMN plan_name TEXT
-        """)
+        conn.commit()
 
-    if "expected_return" not in investment_column_names:
+    except Exception:
+        conn.rollback()
+        raise
 
-        connection.execute("""
-            ALTER TABLE investments
-            ADD COLUMN expected_return REAL DEFAULT 0
-        """)
+    finally:
+        conn.close()
 
-    if "duration_days" not in investment_column_names:
 
-        connection.execute("""
-            ALTER TABLE investments
-            ADD COLUMN duration_days INTEGER DEFAULT 30
-        """)
+def process_matured_investments():
+    """Credit returns for investments whose maturity date has passed."""
 
-    if "start_date" not in investment_column_names:
+    conn = get_db()
 
-        connection.execute("""
-            ALTER TABLE investments
-            ADD COLUMN start_date TIMESTAMP
-        """)
-
-    if "maturity_date" not in investment_column_names:
-
-        connection.execute("""
-            ALTER TABLE investments
-            ADD COLUMN maturity_date TIMESTAMP
-        """)
-
-    if "status" not in investment_column_names:
-
-        connection.execute("""
-            ALTER TABLE investments
-            ADD COLUMN status TEXT DEFAULT 'Active'
-        """)
-
-    # =========================================
-    # WITHDRAWAL REQUESTS
-    # =========================================
-
-    withdrawal_columns = connection.execute("""
-        PRAGMA table_info(withdrawal_requests)
-    """).fetchall()
-
-    withdrawal_column_names = [
-        column["name"]
-        for column in withdrawal_columns
-    ]
-
-    if not withdrawal_column_names:
-
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS withdrawal_requests (
-
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-
-                user_id INTEGER NOT NULL,
-
-                amount REAL NOT NULL,
-
-                status TEXT DEFAULT 'Pending',
-
-                withdrawal_method TEXT,
-
-                bank_name TEXT,
-
-                account_name TEXT,
-
-                account_number TEXT,
-
-                crypto_currency TEXT,
-
-                crypto_network TEXT,
-
-                wallet_address TEXT,
-
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-
-                processed_at TIMESTAMP,
-
-                FOREIGN KEY (user_id)
-                REFERENCES users(id)
-
-            )
-        """)
-
-    else:
-
-        if "withdrawal_method" not in withdrawal_column_names:
-
-            connection.execute("""
-                ALTER TABLE withdrawal_requests
-                ADD COLUMN withdrawal_method TEXT
-            """)
-
-        if "bank_name" not in withdrawal_column_names:
-
-            connection.execute("""
-                ALTER TABLE withdrawal_requests
-                ADD COLUMN bank_name TEXT
-            """)
-
-        if "account_name" not in withdrawal_column_names:
-
-            connection.execute("""
-                ALTER TABLE withdrawal_requests
-                ADD COLUMN account_name TEXT
-            """)
-
-        if "account_number" not in withdrawal_column_names:
-
-            connection.execute("""
-                ALTER TABLE withdrawal_requests
-                ADD COLUMN account_number TEXT
-            """)
-
-        if "crypto_currency" not in withdrawal_column_names:
-
-            connection.execute("""
-                ALTER TABLE withdrawal_requests
-                ADD COLUMN crypto_currency TEXT
-            """)
-
-        if "crypto_network" not in withdrawal_column_names:
-
-            connection.execute("""
-                ALTER TABLE withdrawal_requests
-                ADD COLUMN crypto_network TEXT
-            """)
-
-        if "wallet_address" not in withdrawal_column_names:
-
-            connection.execute("""
-                ALTER TABLE withdrawal_requests
-                ADD COLUMN wallet_address TEXT
-            """)
-
-    # =========================================
-    # DEPOSIT REQUESTS
-    # =========================================
-
-    deposit_columns = connection.execute("""
-        PRAGMA table_info(deposit_requests)
-    """).fetchall()
-
-    deposit_column_names = [
-        column["name"]
-        for column in deposit_columns
-    ]
-
-    # =========================================
-    # CREATE DEPOSIT TABLE IF IT DOES NOT EXIST
-    # =========================================
-
-    if not deposit_column_names:
-
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS deposit_requests (
-
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-
-                user_id INTEGER NOT NULL,
-
-                amount REAL NOT NULL,
-
-                currency TEXT DEFAULT 'USD',
-
-                network TEXT,
-
-                wallet_address TEXT,
-
-                reference TEXT,
-
-                status TEXT DEFAULT 'Pending',
-
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-
-                processed_at TIMESTAMP,
-
-                FOREIGN KEY (user_id)
-                REFERENCES users(id)
-
-            )
-        """)
-
-    # =========================================
-    # MIGRATE EXISTING DEPOSIT TABLE
-    # =========================================
-
-    else:
-
-        if "currency" not in deposit_column_names:
-
-            connection.execute("""
-                ALTER TABLE deposit_requests
-                ADD COLUMN currency TEXT DEFAULT 'USD'
-            """)
-
-        if "network" not in deposit_column_names:
-
-            connection.execute("""
-                ALTER TABLE deposit_requests
-                ADD COLUMN network TEXT
-            """)
-
-        if "wallet_address" not in deposit_column_names:
-
-            connection.execute("""
-                ALTER TABLE deposit_requests
-                ADD COLUMN wallet_address TEXT
-            """)
-
-        if "reference" not in deposit_column_names:
-
-            connection.execute("""
-                ALTER TABLE deposit_requests
-                ADD COLUMN reference TEXT
-            """)
-
-    # =========================================
-    # RECHECK DEPOSIT COLUMNS
-    # =========================================
-
-    deposit_columns = connection.execute("""
-        PRAGMA table_info(deposit_requests)
-    """).fetchall()
-
-    deposit_column_names = [
-        column["name"]
-        for column in deposit_columns
-    ]
-
-    # =========================================
-    # RECHECK INVESTMENT COLUMNS
-    # =========================================
-
-    investment_columns = connection.execute("""
-        PRAGMA table_info(investments)
-    """).fetchall()
-
-    investment_column_names = [
-        column["name"]
-        for column in investment_columns
-    ]
-
-    # =========================================
-    # REPAIR OLD INVESTMENTS
-    # =========================================
-
-    if (
-        "start_date" in investment_column_names
-        and "maturity_date" in investment_column_names
-    ):
-
-        old_investments = connection.execute("""
-            SELECT
-                id,
-                duration_days,
-                start_date,
-                maturity_date
+    try:
+        investments = conn.execute(
+            """
+            SELECT id, user_id, plan_name, amount, expected_return
             FROM investments
-        """).fetchall()
+            WHERE status = 'Active'
+              AND maturity_date IS NOT NULL
+              AND maturity_date <= %s
+            """,
+            (datetime.now().isoformat(),)
+        ).fetchall()
 
-        for investment in old_investments:
+        for investment in investments:
+            investment_id = investment["id"]
+            user_id = investment["user_id"]
+            plan_name = investment["plan_name"]
+            expected_return = float(investment["expected_return"] or 0)
 
-            duration_days = investment["duration_days"]
+            conn.execute(
+                """
+                UPDATE users
+                SET balance = COALESCE(balance, 0) + %s
+                WHERE id = %s
+                """,
+                (expected_return, user_id)
+            )
 
-            if not duration_days or duration_days <= 0:
-                duration_days = 30
+            conn.execute(
+                """
+                UPDATE investments
+                SET status = 'Completed'
+                WHERE id = %s
+                """,
+                (investment_id,)
+            )
 
-            start_date = investment["start_date"]
-            maturity_date = investment["maturity_date"]
-
-            # =========================================
-            # MISSING START DATE
-            # =========================================
-
-            if not start_date:
-
-                start_datetime = datetime.now()
-
-                start_date = start_datetime.isoformat()
-
-                maturity_datetime = (
-                    start_datetime
-                    + timedelta(days=duration_days)
+            conn.execute(
+                """
+                INSERT INTO transactions
+                    (user_id, type, amount, status, description, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    user_id,
+                    "Investment Return",
+                    expected_return,
+                    "Completed",
+                    f"Return from {plan_name} investment",
+                    datetime.now().isoformat()
                 )
+            )
 
-                maturity_date = maturity_datetime.isoformat()
+        conn.commit()
 
-                connection.execute("""
-                    UPDATE investments
-                    SET
-                        duration_days = ?,
-                        start_date = ?,
-                        maturity_date = ?
-                    WHERE id = ?
-                """, (
-                    duration_days,
-                    start_date,
-                    maturity_date,
-                    investment["id"]
-                ))
+    except Exception:
+        conn.rollback()
+        raise
 
-            # =========================================
-            # MISSING MATURITY DATE
-            # =========================================
+    finally:
+        conn.close()
 
-            elif not maturity_date:
-
-                try:
-
-                    parsed_start_date = datetime.fromisoformat(
-                        start_date
-                    )
-
-                except (ValueError, TypeError):
-
-                    parsed_start_date = datetime.now()
-
-                    start_date = parsed_start_date.isoformat()
-
-                maturity_datetime = (
-                    parsed_start_date
-                    + timedelta(days=duration_days)
-                )
-
-                maturity_date = maturity_datetime.isoformat()
-
-                connection.execute("""
-                    UPDATE investments
-                    SET
-                        duration_days = ?,
-                        start_date = ?,
-                        maturity_date = ?
-                    WHERE id = ?
-                """, (
-                    duration_days,
-                    start_date,
-                    maturity_date,
-                    investment["id"]
-                ))
-
-            # =========================================
-            # CHECK INVALID DATES
-            # =========================================
-
-            else:
-
-                try:
-
-                    datetime.fromisoformat(start_date)
-                    datetime.fromisoformat(maturity_date)
-
-                except (ValueError, TypeError):
-
-                    start_datetime = datetime.now()
-
-                    maturity_datetime = (
-                        start_datetime
-                        + timedelta(days=duration_days)
-                    )
-
-                    connection.execute("""
-                        UPDATE investments
-                        SET
-                            duration_days = ?,
-                            start_date = ?,
-                            maturity_date = ?
-                        WHERE id = ?
-                    """, (
-                        duration_days,
-                        start_datetime.isoformat(),
-                        maturity_datetime.isoformat(),
-                        investment["id"]
-                    ))
-
-    # =========================================
-    # SAVE CHANGES
-    # =========================================
-
-    connection.commit()
-
-    connection.close()

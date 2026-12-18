@@ -1082,7 +1082,7 @@ def withdraw():
             crypto_network,
             wallet_address
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
     """, (
         session["user_id"],
         amount,
@@ -1096,7 +1096,7 @@ def withdraw():
         wallet_address
     ))
 
-    withdrawal_id = cursor.lastrowid
+    withdrawal_id = cursor.fetchone()["id"]
 
     # =========================================
     # CREATE TRANSACTION RECORD
@@ -1161,3 +1161,4 @@ def withdraw():
     return redirect(
         url_for("user.wallet")
     )
+
